@@ -1,0 +1,15 @@
+services:
+  delay-tuning:
+    build: .
+    image: delay-tuning:latest
+    container_name: delay-tuning
+    ports:
+      - "8000:8000"
+    volumes:
+      - delay-data:/data
+    environment:
+      DELAY_DB_PATH: /data/delay_tuning.db
+    restart: unless-stopped
+
+volumes:
+  delay-data:
