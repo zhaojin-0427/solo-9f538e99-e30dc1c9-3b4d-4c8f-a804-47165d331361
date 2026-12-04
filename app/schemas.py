@@ -86,5 +86,61 @@ class StaleSheetOut(BaseModel):
     message: str
 
 
+class RackChannelUpsert(BaseModel):
+    channel_id: str = Field(min_length=1, max_length=64, examples=["A"])
+    switch_on: bool = Field(description="初始开关：true=响，false=静音")
+    behavior: Literal["ack", "reject", "delay"] = Field(
+        default="ack",
+        description=(
+            "机架对开关请求的处置：ack 立即切换并回执；"
+            "delay 先切换再延后回执；reject 拒绝本次请求"
+        ),
+    )
+
+
+class RackConfigRequest(BaseModel):
+    channels: list[RackChannelUpsert] = Field(min_length=1)
+
+
+class RackChannelOut(BaseModel):
+    channel_id: str
+    switch_on: bool = Field(description="机架实际开关")
+    behavior: Literal["ack", "reject", "delay"]
+    held: bool = Field(description="是否正被试听占用")
+    required_on: bool | None = Field(description="占用方要求的开关")
+    baseline_on: bool | None = Field(description="首次占用前的开关（释放后恢复目标）")
+    occupants: int = Field(description="当前占用该路的试听场数")
+
+
+class AuditionRequest(BaseModel):
+    sheet_id: str = Field(min_length=1, max_length=64, description="已签发调音单号")
+    area_id: str = Field(min_length=1, max_length=64, examples=["zone-1"])
+    listen_channel: str = Field(
+        min_length=1, max_length=64, description="要听的那一路", examples=["A"]
+    )
+
+
+class AuditionChannelOut(BaseModel):
+    channel_id: str
+    role: Literal["listen", "mute"]
+    required_on: bool
+    acked: bool = Field(description="机架是否已回执")
+
+
+class AuditionOut(BaseModel):
+    audition_id: str
+    sheet_id: str
+    area_id: str
+    measured_version: int
+    listen_channel: str
+    mute_channel: str
+    status: Literal["waiting", "started", "failed", "ended"]
+    channels: list[AuditionChannelOut]
+    failed_channels: list[str] = Field(description="开测失败时报出错的线路")
+    created_at: str
+    started_at: str | None
+    ended_at: str | None
+
+
 class SimpleError(BaseModel):
     detail: str

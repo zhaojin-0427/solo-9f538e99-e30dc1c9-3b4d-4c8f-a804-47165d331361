@@ -1,4 +1,4 @@
-"""FastAPI 入口：延时单调音服务。
+"""FastAPI 入口：延时单调音服务 + 交叠座区单路试听。
 
 版号语义
 --------
@@ -8,6 +8,15 @@
   场务更正测量只会产生新版，不影响正在进行的计算。
 - 签发前复查最新版号：若已换版，可按新版重算（accept_newer_version=true），
   也可回报 stale 并给出最新版号供重试。
+
+试听语义
+--------
+- 试听填已签发单号、座区与要听的一路；另一路按**签发时的测量**
+  （该单所用版号的快照）确定并静音。
+- 本地模拟机架按路处置开关请求：立即回执、拒绝、或先切换再延后回执；
+  两路都确认才算开测，等待与已开测都占用线路。
+- 共用一路时开关要求相同可并行，相反整笔退回；失败或结束只释放本次
+  占用，一路的最后一场释放后恢复其首次占用前的开关。
 """
 
 from __future__ import annotations
@@ -20,10 +29,15 @@ from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 from sqlite3 import Connection
 
-from . import db
+from . import audition as audition_svc
+from . import db, rack
 from .schemas import (
+    AuditionOut,
+    AuditionRequest,
     CorrectionRequest,
     IssueRequest,
+    RackChannelOut,
+    RackConfigRequest,
     SheetOut,
     SimpleError,
     SnapshotOut,
@@ -75,6 +89,10 @@ def _seed_if_empty() -> None:
                 remove_areas=[],
                 note="初始示例测量（A/B/C 三路，B 为共用音箱）",
             )
+        if db.rack_is_empty(conn):
+            with conn:
+                for cid in ("A", "B", "C"):
+                    db.rack_channel_insert(conn, cid, True, "ack")
     finally:
         conn.close()
 
@@ -90,9 +108,10 @@ app = FastAPI(
     title="音箱延时单调音服务",
     description=(
         "为至多 8 路音箱计算非负整数延时，使每个座区调整后的整个实测"
-        "时差区间都落在允许误差内，并最小化单路最大延时。"
+        "时差区间都落在允许误差内，并最小化单路最大延时；支持交叠座区"
+        "单路试听（本地模拟机架执行开关切换）。"
     ),
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -346,3 +365,176 @@ def sheet_by_id(sheet_id: str, conn: Connection = Depends(get_conn)) -> dict[str
     if sheet is None:
         raise HTTPException(404, f"调音单 {sheet_id} 不存在")
     return sheet
+
+
+# ---------------------------------------------------------------------------
+# 模拟机架
+# ---------------------------------------------------------------------------
+
+
+@app.put(
+    "/api/v1/rack/channels",
+    response_model=list[RackChannelOut],
+    tags=["模拟机架"],
+    responses={409: {"model": SimpleError}},
+    summary="设置各路初始开关与开关请求行为",
+)
+def configure_rack(
+    payload: RackConfigRequest, conn: Connection = Depends(get_conn)
+) -> list[dict[str, Any]]:
+    ids = [c.channel_id for c in payload.channels]
+    if len(set(ids)) != len(ids):
+        raise HTTPException(400, "本次配置中音箱编号重复")
+    try:
+        with conn:
+            for item in payload.channels:
+                rack.configure_channel(
+                    conn, item.channel_id, item.switch_on, item.behavior
+                )
+    except rack.RackHeldError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return rack.list_channels(conn)
+
+
+@app.get(
+    "/api/v1/rack/channels",
+    response_model=list[RackChannelOut],
+    tags=["模拟机架"],
+    summary="查看机架实际开关与线路占用",
+)
+def rack_status(conn: Connection = Depends(get_conn)) -> list[dict[str, Any]]:
+    return rack.list_channels(conn)
+
+
+@app.post(
+    "/api/v1/rack/channels/{channel_id}/receipt",
+    response_model=AuditionOut,
+    tags=["模拟机架"],
+    responses={404: {"model": SimpleError}},
+    summary="模拟机架延后回执送达（确认等待中的试听）",
+)
+def rack_receipt(channel_id: str, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+    audition = audition_svc.deliver_receipt(conn, channel_id)
+    if audition is None:
+        raise HTTPException(404, f"音箱 {channel_id} 没有等待中的回执")
+    return audition
+
+
+# ---------------------------------------------------------------------------
+# 试听
+# ---------------------------------------------------------------------------
+
+
+@app.post(
+    "/api/v1/auditions",
+    response_model=AuditionOut,
+    status_code=201,
+    tags=["试听"],
+    responses={
+        200: {"model": AuditionOut, "description": "开测失败（status=failed，报出错线路）"},
+        400: {"model": SimpleError},
+        404: {"model": SimpleError},
+        409: {"model": SimpleError, "description": "共用线路开关要求相反整笔退回，或调音单未签发"},
+    },
+    summary="开测试听：填已签发单号、座区与要听的一路",
+)
+def start_audition(
+    payload: AuditionRequest, conn: Connection = Depends(get_conn)
+) -> JSONResponse:
+    sheet = db.get_sheet(conn, payload.sheet_id)
+    if sheet is None:
+        raise HTTPException(404, f"调音单 {payload.sheet_id} 不存在")
+    if sheet["status"] != "issued":
+        raise HTTPException(
+            409,
+            f"调音单 {payload.sheet_id} 未签发（status={sheet['status']}），不能试听",
+        )
+
+    # 按签发时的测量（该单所用版号的快照）找到该静音的另一路
+    snapshot = db.get_snapshot(conn, sheet["measured_version"])
+    assert snapshot is not None
+    area = next(
+        (a for a in snapshot["areas"] if a["area_id"] == payload.area_id), None
+    )
+    if area is None:
+        raise HTTPException(
+            404,
+            f"座区 {payload.area_id} 不在调音单 {payload.sheet_id} 签发时的"
+            f"测量（版号 {sheet['measured_version']}）中",
+        )
+    pair = (area["front_channel"], area["rear_channel"])
+    if payload.listen_channel not in pair:
+        raise HTTPException(
+            400,
+            f"座区 {payload.area_id} 只有 {'/'.join(pair)} 两路，"
+            "要听的一路必须是其中之一",
+        )
+    mute_channel = pair[1] if payload.listen_channel == pair[0] else pair[0]
+
+    try:
+        result = audition_svc.start_audition(
+            conn,
+            sheet=sheet,
+            area_id=payload.area_id,
+            listen_channel=payload.listen_channel,
+            mute_channel=mute_channel,
+        )
+    except audition_svc.AuditionConflictError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+    if result["status"] == "failed":
+        # 与无解调音单同一惯例：请求已处理，结果以状态回报（报出错线路）
+        return JSONResponse(status_code=200, content=result)
+    return JSONResponse(status_code=201, content=result)
+
+
+@app.get(
+    "/api/v1/auditions",
+    response_model=list[AuditionOut],
+    tags=["试听"],
+    summary="列出全部试听（可按状态过滤）",
+)
+def list_auditions(
+    status: str | None = Query(
+        default=None, pattern="^(waiting|started|failed|ended)$"
+    ),
+    conn: Connection = Depends(get_conn),
+) -> list[dict[str, Any]]:
+    auditions = db.list_auditions(conn)
+    if status:
+        auditions = [a for a in auditions if a["status"] == status]
+    return auditions
+
+
+@app.get(
+    "/api/v1/auditions/{audition_id}",
+    response_model=AuditionOut,
+    tags=["试听"],
+    responses={404: {"model": SimpleError}},
+    summary="按试听编号查阅状态与每路回执",
+)
+def audition_by_id(
+    audition_id: str, conn: Connection = Depends(get_conn)
+) -> dict[str, Any]:
+    audition = db.get_audition(conn, audition_id)
+    if audition is None:
+        raise HTTPException(404, f"试听 {audition_id} 不存在")
+    return audition
+
+
+@app.post(
+    "/api/v1/auditions/{audition_id}/end",
+    response_model=AuditionOut,
+    tags=["试听"],
+    responses={404: {"model": SimpleError}, 409: {"model": SimpleError}},
+    summary="结束试听：释放本次占用，末位释放的路恢复占用前开关",
+)
+def end_audition(
+    audition_id: str, conn: Connection = Depends(get_conn)
+) -> dict[str, Any]:
+    try:
+        return audition_svc.end_audition(conn, audition_id)
+    except LookupError:
+        raise HTTPException(404, f"试听 {audition_id} 不存在") from None
+    except audition_svc.AuditionStateError as exc:
+        raise HTTPException(409, str(exc)) from exc
